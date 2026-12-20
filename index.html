@@ -546,19 +546,9 @@ async function fastExport(W, H, prog){
     ae.encode(ad); ad.close();
     if (ae.encodeQueueSize > 20) await tick();
   }
-  camY = null;
-  const frames = Math.ceil(buf.duration*FPS);
-  for (let i = 0; i < frames; i++){
-    if (err) throw err;
-    if (cancelFlag) throw new Error('cancel');
-    const sec = i/FPS, pos = Math.min(Math.max(0, sec - LEAD)*tf, totalTime);
-    drawFrame(pos);
-    const vf = new VideoFrame(cv, {timestamp: Math.round(sec*1e6), duration: Math.round(1e6/FPS)});
-    ve.encode(vf, {keyFrame: i % (FPS*2) === 0}); vf.close();
-    while (ve.encodeQueueSize > 6) await tick();
-    if (i % 10 === 0){ prog('映像を作っています…', i/frames); await tick(); }
-  }
-  await ve.flush(); await ae.flush();
+  const errRef = {get e(){ return err; }};
+  await encodeFrames(ve, Math.ceil(buf.duration*FPS), prog, errRef);
+  await ae.flush();
   if (err) throw err;
   muxer.finalize();
   const blob = new Blob([muxer.target.buffer], {type:'video/mp4'});
@@ -567,6 +557,126 @@ async function fastExport(W, H, prog){
   if (pk !== null && pk < 1e-4) throw new Error('silentEnc');
   lastInfo = '早送り方式' + (pk === null ? '' : '・音あり');
   return {blob, ext:'mp4'};
+}
+
+// iPad Safari 用：H.264 映像 ＋ 無圧縮PCM音声 の .mov を自前で組み立てる
+function buildMov(o){
+  const {width:W, height:H, fps, video, avcC, pcm, sampleRate:SR, channels:CH} = o;
+  const enc = new TextEncoder();
+  const u32 = v => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0); return b; };
+  const u16 = v => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v & 0xffff); return b; };
+  const bytes = (...a) => new Uint8Array(a);
+  const zeros = n => new Uint8Array(n);
+  const str = s => enc.encode(s);
+  const cat = parts => { let n = 0; for (const p of parts) n += p.length; const r = new Uint8Array(n); let k = 0; for (const p of parts){ r.set(p, k); k += p.length; } return r; };
+  const box = (type, ...parts) => { const body = cat(parts); return cat([u32(body.length + 8), str(type), body]); };
+  const full = (type, ver, flags, ...parts) => box(type, bytes(ver, (flags>>16)&255, (flags>>8)&255, flags&255), ...parts);
+  const matrix = cat([u32(0x10000),u32(0),u32(0),u32(0),u32(0x10000),u32(0),u32(0),u32(0),u32(0x40000000)]);
+
+  const VTS = fps * 1000, VDUR = 1000;               // 映像の時間単位
+  const nV = video.length, nA = pcm.length / CH;      // サンプル数
+  const vDurMs = Math.round(nV / fps * 1000), aDurMs = Math.round(nA / SR * 1000), movDur = Math.max(vDurMs, aDurMs);
+
+  // mdat：1秒ごとに映像と音を交互に並べる
+  const chunksV = [], chunksA = [], mparts = [];
+  let off = 0;
+  const pcmBytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);   // little-endian (sowt)
+  const secs = Math.ceil(Math.max(nV / fps, nA / SR)) + 1;
+  for (let s = 0; s < secs; s++){
+    const v0 = s * fps, v1 = Math.min(nV, (s + 1) * fps);
+    if (v1 > v0){ chunksV.push({off, n: v1 - v0}); for (let i = v0; i < v1; i++){ mparts.push(video[i].data); off += video[i].data.length; } }
+    const a0 = s * SR, a1 = Math.min(nA, (s + 1) * SR);
+    if (a1 > a0){ chunksA.push({off, n: a1 - a0}); const seg = pcmBytes.subarray(a0 * CH * 2, a1 * CH * 2); mparts.push(seg); off += seg.length; }
+  }
+  const ftyp = box('ftyp', str('qt  '), u32(0x200), str('qt  '));
+  const mdatHead = 8;
+  const base = ftyp.length + mdatHead;
+
+  const stsc = chunks => { const e = []; let last = -1; chunks.forEach((c, i) => { if (c.n !== last){ e.push([i + 1, c.n]); last = c.n; } });
+    return full('stsc', 0, 0, u32(e.length), ...e.map(([f, n]) => cat([u32(f), u32(n), u32(1)]))); };
+  const stco = chunks => full('stco', 0, 0, u32(chunks.length), ...chunks.map(c => u32(base + c.off)));
+  const dinf = box('dinf', full('dref', 0, 0, u32(1), full('url ', 0, 1)));
+  const hdlr = (t, name) => full('hdlr', 0, 0, str('mhlr'), str(t), zeros(12), bytes(name.length), str(name));
+  const tkhd = (id, dur, vol, w, h) => full('tkhd', 0, 3, u32(0), u32(0), u32(id), u32(0), u32(dur), zeros(8), u16(0), u16(0), u16(vol), u16(0), matrix, u32(w << 16), u32(h << 16));
+  const mdhd = (ts, dur) => full('mdhd', 0, 0, u32(0), u32(0), u32(ts), u32(dur), u16(0x7fff), u16(0));
+  const elst = dur => box('edts', full('elst', 0, 0, u32(1), u32(dur), u32(0), u32(0x10000)));
+
+  // 映像トラック
+  const avc1 = box('avc1', zeros(6), u16(1), zeros(16), u16(W), u16(H), u32(0x480000), u32(0x480000), u32(0), u16(1),
+    zeros(32), u16(0x18), u16(0xffff), box('avcC', avcC));
+  const keys = []; video.forEach((v, i) => { if (v.key) keys.push(i + 1); });
+  const vstbl = box('stbl',
+    full('stsd', 0, 0, u32(1), avc1),
+    full('stts', 0, 0, u32(1), u32(nV), u32(VDUR)),
+    full('stss', 0, 0, u32(keys.length), ...keys.map(u32)),
+    stsc(chunksV),
+    full('stsz', 0, 0, u32(0), u32(nV), ...video.map(v => u32(v.data.length))),
+    stco(chunksV));
+  const vtrak = box('trak', tkhd(1, vDurMs, 0, W, H), elst(vDurMs),
+    box('mdia', mdhd(VTS, nV * VDUR), hdlr('vide', 'VideoHandler'),
+      box('minf', full('vmhd', 0, 1, zeros(8)), hdlr('url ', 'DataHandler'), dinf, vstbl)));
+
+  // 音声トラック（16bit PCM リトルエンディアン）
+  const sowt = box('sowt', zeros(6), u16(1), u16(0), u16(0), u32(0), u16(CH), u16(16), u16(0), u16(0), u32(SR * 65536),
+    box('chan', u32(0), u32(CH === 2 ? 0x650002 : 0x640001), u32(0), u32(0)));
+  const astbl = box('stbl',
+    full('stsd', 0, 0, u32(1), sowt),
+    full('stts', 0, 0, u32(1), u32(nA), u32(1)),
+    stsc(chunksA),
+    full('stsz', 0, 0, u32(CH * 2), u32(nA)),
+    stco(chunksA));
+  const atrak = box('trak', tkhd(2, aDurMs, 0x100, 0, 0), elst(aDurMs),
+    box('mdia', mdhd(SR, nA), hdlr('soun', 'SoundHandler'),
+      box('minf', full('smhd', 0, 0, zeros(4)), hdlr('url ', 'DataHandler'), dinf, astbl)));
+
+  const mvhd = full('mvhd', 0, 0, u32(0), u32(0), u32(1000), u32(movDur), u32(0x10000), u16(0x100), zeros(10), matrix, zeros(24), u32(3));
+  const moov = box('moov', mvhd, vtrak, atrak);
+  const mdatSize = off + mdatHead;
+  return new Blob([ftyp, u32(mdatSize), str('mdat'), ...mparts, moov], {type: 'video/quicktime'});
+}
+
+const isSafari = /Safari/.test(navigator.userAgent) && !/Chrome|CriOS|FxiOS|Edg|Android/.test(navigator.userAgent);
+// 映像を1コマずつ作って VideoEncoder に渡す（共通）
+async function encodeFrames(ve, frames, prog, errRef){
+  camY = null;
+  for (let i = 0; i < frames; i++){
+    if (errRef.e) throw errRef.e;
+    if (cancelFlag) throw new Error('cancel');
+    const sec = i/FPS, pos = Math.min(Math.max(0, sec - LEAD)*tf, totalTime);
+    drawFrame(pos);
+    const vf = new VideoFrame(cv, {timestamp: Math.round(sec*1e6), duration: Math.round(1e6/FPS)});
+    ve.encode(vf, {keyFrame: i % (FPS*2) === 0}); vf.close();
+    while (ve.encodeQueueSize > 6) await tick();
+    if (i % 10 === 0){ prog('映像を作っています…', i/frames); await tick(); }
+  }
+  await ve.flush();
+  if (errRef.e) throw errRef.e;
+}
+// iPad Safari 向け：映像はH.264、音は無圧縮で .mov にまとめる（AudioEncoder不要）
+async function movExport(W, H, prog){
+  if (!('VideoEncoder' in window) || !('VideoFrame' in window) || !('OfflineAudioContext' in window)) throw new Error('nocodec');
+  let vcfg = null;
+  const cands = H > 800 ? ['avc1.42e028','avc1.42e02a','avc1.4d0028','avc1.640028'] : ['avc1.42e01f','avc1.42e028','avc1.4d001f','avc1.640028'];
+  for (const c of cands){ const cfg = {codec:c, width:W, height:H, bitrate: H>800 ? 8e6 : 4e6, framerate:FPS, avc:{format:'avc'}};
+    try{ if ((await VideoEncoder.isConfigSupported(cfg)).supported){ vcfg = cfg; break; } }catch(e){} }
+  if (!vcfg) throw new Error('nocodec');
+  const sr = 48000;
+  prog('音を作っています…', 0);
+  let buf = await renderAudio(sr, false);
+  if (peakOf(buf) < 1e-4){ prog('簡易シンセで音を作り直しています…', 0); buf = await renderAudio(sr, true); }
+  const c0 = buf.getChannelData(0), c1 = buf.getChannelData(1), N = buf.length, pcm = new Int16Array(N*2);
+  for (let i = 0; i < N; i++){ const a = Math.max(-1, Math.min(1, c0[i])), b = Math.max(-1, Math.min(1, c1[i])); pcm[i*2] = a*32767; pcm[i*2+1] = b*32767; }
+  const video = []; let avcC = null; const errRef = {e:null};
+  const ve = new VideoEncoder({output:(chunk, meta)=>{
+      if (!avcC && meta && meta.decoderConfig && meta.decoderConfig.description){ const d = meta.decoderConfig.description; avcC = new Uint8Array(d.buffer ? d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength) : d.slice(0)); }
+      const data = new Uint8Array(chunk.byteLength); chunk.copyTo(data); video.push({data, key: chunk.type === 'key'});
+    }, error:e=>{ errRef.e = e; }});
+  ve.configure(vcfg);
+  await encodeFrames(ve, Math.ceil(buf.duration*FPS), prog, errRef);
+  ve.close();
+  if (!avcC || !video.length) throw new Error('nocodec');
+  lastInfo = '早送り方式（MOV）・音あり';
+  return {blob: buildMov({width:W, height:H, fps:FPS, video, avcC, pcm, sampleRate:sr, channels:2}), ext:'mov'};
 }
 
 // 早送りできないブラウザ用：実時間で録画
@@ -606,9 +716,11 @@ async function exportCurrent(prog){
   const [W,H] = $('res').value.split('x').map(Number); cv.width = W; cv.height = H;
   prog('準備中…', 0);
   await prepareImage(W);
-  if (canFast()){
-    try{ return await fastExport(W, H, prog); }
-    catch(e){ if (e.message === 'cancel') throw e; console.warn('fast export failed:', e); }
+  const ways = isSafari ? [movExport, fastExport] : [fastExport, movExport];
+  for (const way of ways){
+    if (way === fastExport && !canFast()) continue;
+    try{ return await way(W, H, prog); }
+    catch(e){ if (e.message === 'cancel') throw e; console.warn('export failed:', e); }
   }
   ensureAC();
   const r = await realtimeExport(W, H, prog);
@@ -745,7 +857,7 @@ $('queue').onclick = e => {
   else if (b.dataset.a === 'save') saveBlob(it.blob, it.out, null);
   else if (b.dataset.a === 'del'){ queue.splice(+b.dataset.i,1); if (curItem === it) curItem = null; renderQueue(); }
 };
-$('modeNote').textContent = canFast() ? '早送りで作ります（曲の長さより短い時間でできます）。今のテンポ・音色・音量で作ります。' : 'このブラウザでは早送りで作れないため、曲の長さと同じ時間をかけて録画します。途中で画面を切り替えないでください。';
+$('modeNote').textContent = (canFast() || 'VideoEncoder' in window) ? '早送りで作ります（曲の長さより短い時間でできます）。今のテンポ・音色・音量で作ります。' : 'このブラウザでは早送りで作れないため、曲の長さと同じ時間をかけて録画します。途中で画面を切り替えないでください。';
 scoreEl.addEventListener('click', e => {
   if (!loaded || exporting || !steps.length) return;
   const r = scoreEl.querySelector('svg').getBoundingClientRect();
