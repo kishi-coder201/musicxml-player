@@ -72,6 +72,12 @@ aside{display:grid;gap:16px;align-content:start}
 #out{margin-top:10px;display:none}
 #out video{width:100%;border-radius:8px;background:#000}
 #status{font-size:14px;margin-top:8px;min-height:1.5em}
+#queue{margin-top:10px}
+.q{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
+.q .qn{background:none;border:0;padding:0;min-height:36px;text-align:start;font-weight:700;color:var(--ink);overflow-wrap:anywhere}
+.q .qs{grid-column:1/-1;font-size:13px;color:var(--mute);margin-top:-6px}
+.q.cur .qn{color:var(--acc)}
+.q button.sm{min-height:36px;padding:0 10px;font-size:14px}
 .exrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 </style>
 <main>
@@ -93,16 +99,26 @@ aside{display:grid;gap:16px;align-content:start}
         <button class="rec" id="export" disabled>● 書き出し開始</button>
         <button id="cancel" style="display:none">中止</button>
       </div>
-      <p class="note">曲の長さと同じ時間をかけて録画します。今のテンポ・音色・音量のまま記録され、途中で画面を切り替えると止まることがあります。</p>
+      <p class="note" id="modeNote"></p>
       <canvas id="prev" width="1280" height="720"></canvas>
       <div id="status"></div>
       <div id="out"><video id="vid" controls playsinline></video>
         <div class="exrow" style="margin-top:8px"><button class="pri" id="save">動画を保存</button><span class="note" id="saveNote" style="margin:0"></span></div>
       </div>
     </section>
+    <section class="card">
+      <h2>まとめて書き出し</h2>
+      <div class="exrow"><button id="addMany">楽譜を追加（複数可）</button>
+        <input type="file" id="files2" multiple accept=".musicxml,.xml,.mxl,application/vnd.recordare.musicxml+xml,application/xml,text/xml" style="display:none">
+        <button class="rec" id="runAll" disabled>● 全部書き出す</button></div>
+      <div id="queue"></div>
+      <label class="s" style="margin-top:8px"><input type="checkbox" id="autoSave" checked> できた動画から自動で保存</label>
+      <p class="note">曲名をタップすると上の楽譜に開き、音色や音量をその曲ごとに変えられます（変えなければ自動で選んだ音色）。解像度・テンポは上の設定を使います。</p>
+    </section>
   </aside>
 </main>
 
+<script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.1.3/build/mp4-muxer.js" onerror="document.write('<script src=&quot;https://cdn.jsdelivr.net/npm/mp4-muxer@5/build/mp4-muxer.js&quot;><\/script>')"></script>
 <script src="https://cdn.jsdelivr.net/npm/soundfont-player@0.12.0/dist/soundfont-player.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@1.8.9/build/opensheetmusicdisplay.min.js" onerror="document.write('<script src=&quot;https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@1/build/opensheetmusicdisplay.min.js&quot;><\/script>')"></script>
 <script>
@@ -145,6 +161,17 @@ const IMAP = Object.fromEntries(INSTR.map(i => [i.id, i]));
 const SF_BASES = ['https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/','https://gleitz.github.io/midi-js-soundfonts/MusyngKite/'];
 const useSF = () => $('sndMode').value === 'sf' && !!window.Soundfont;
 const timeout = (pr, ms) => Promise.race([pr, new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')), ms))]);
+function sfLoad(ctx, name, dest){
+  return (async()=>{ for (const base of SF_BASES){
+    try{ return await timeout(Soundfont.instrument(ctx, name, {destination: dest, nameToUrl: n => base + n + '-mp3.js'}), 25000); }catch(e){} }
+    throw new Error('sf'); })();
+}
+// 長い音（タイなど）は、管・弦・声の音色ではサンプルをループさせて最後まで伸ばす
+function sfPlay(pl, p, midi, when, dur, vel){
+  const o = {duration: dur, gain: vel*1.6};
+  if (!IMAP[p.instr].s.perc && dur > .9){ o.loop = true; o.loopStart = .3; o.loopEnd = .9; }
+  return pl.play(midi, when, o);
+}
 async function loadSF(p){
   p.sf = null;
   if (!useSF() || !ac) return;
@@ -193,21 +220,21 @@ function ensureAC(){
 }
 
 let active = [];
-function synthNote(p, dest, midi, when, dur, vel){
+function synthNote(ctx, p, dest, midi, when, dur, vel){
   const f = 440*Math.pow(2,(midi-69)/12);
-  const env = ac.createGain(); env.gain.value = 0;
+  const env = ctx.createGain(); env.gain.value = 0;
   let tail = env;
-  if (p.lp){ const fl=ac.createBiquadFilter(); fl.type='lowpass'; fl.frequency.value=Math.min(f*p.lp,14000); fl.Q.value=p.bp?4:.7;
+  if (p.lp){ const fl=ctx.createBiquadFilter(); fl.type='lowpass'; fl.frequency.value=Math.min(f*p.lp,14000); fl.Q.value=p.bp?4:.7;
     if (p.sweep){ fl.frequency.setValueAtTime(f*1.5,when); fl.frequency.linearRampToValueAtTime(Math.min(f*p.lp,14000),when+.06); }
     env.connect(fl); tail=fl; }
   tail.connect(dest);
   const oscs=[];
-  const mk=(type,freq,g,det)=>{ const o=ac.createOscillator(); o.type=type; o.frequency.value=freq; if(det)o.detune.value=det;
-    const gg=ac.createGain(); gg.gain.value=g; o.connect(gg); gg.connect(env); oscs.push(o); return o; };
+  const mk=(type,freq,g,det)=>{ const o=ctx.createOscillator(); o.type=type; o.frequency.value=freq; if(det)o.detune.value=det;
+    const gg=ctx.createGain(); gg.gain.value=g; o.connect(gg); gg.connect(env); oscs.push(o); return o; };
   mk(p.w,f,1,0);
   if (p.det){ mk(p.w,f,.7,p.det); mk(p.w,f,.7,-p.det); }
   (p.h||[]).forEach(([w,m,g])=>{ if (f*m < 16000) mk(w,f*m,g,0); });
-  if (p.vib){ const l=ac.createOscillator(); l.frequency.value=p.vib[0]; const lg=ac.createGain(); lg.gain.value=f*p.vib[1];
+  if (p.vib){ const l=ctx.createOscillator(); l.frequency.value=p.vib[0]; const lg=ctx.createGain(); lg.gain.value=f*p.vib[1];
     l.connect(lg); oscs.forEach(o=>lg.connect(o.frequency)); oscs.push(l); }
   const norm = 1 + (p.det?1.4:0) + (p.h||[]).reduce((s,h)=>s+h[2],0)*.6;
   const peak = vel*.32*(WG[p.w]||1)/norm;
@@ -218,8 +245,8 @@ function synthNote(p, dest, midi, when, dur, vel){
   g.setTargetAtTime(0,end,p.r/3);
   const stopAt=end+p.r*3+.05;
   oscs.forEach(o=>{ o.start(when); o.stop(stopAt); });
-  return { end:stopAt, stop(){ try{ const t=ac.currentTime; g.cancelScheduledValues(t); g.setValueAtTime(g.value,t); g.linearRampToValueAtTime(0,t+.03); }catch(e){}
-    oscs.forEach(o=>{ try{o.stop(ac.currentTime+.05)}catch(e){} }); } };
+  return { end:stopAt, stop(){ try{ const t=ctx.currentTime; g.cancelScheduledValues(t); g.setValueAtTime(g.value,t); g.linearRampToValueAtTime(0,t+.03); }catch(e){}
+    oscs.forEach(o=>{ try{o.stop(ctx.currentTime+.05)}catch(e){} }); } };
 }
 
 // ---------- 楽譜 ----------
@@ -227,7 +254,9 @@ let osmd=null, parts=[], notes=[], steps=[], totalTime=0, title='楽譜', svgOff
 const scoreEl = $('score');
 $('zoom').value = innerWidth < 700 ? '0.5' : '0.7';
 
-async function loadScore(content, name){
+let curItem = null;
+async function loadScore(content, name, item){
+  curItem = item || null; renderQueue();
   stop();
   $('empty')?.remove();
   setStatus('楽譜を読み込み中…');
@@ -237,7 +266,7 @@ async function loadScore(content, name){
   }catch(e){ setStatus('読み込めませんでした。MusicXML（.musicxml / .xml / .mxl）か確認してください。'); console.error(e); return; }
   title = (osmd.Sheet.TitleString || name || '楽譜').trim() || '楽譜';
   ensureAC();
-  setupParts();
+  setupParts(item && item.cfg);
   render();
   setStatus('');
 }
@@ -252,12 +281,13 @@ function render(){
   curPos = Math.min(curPos,totalTime); showPos(curPos);
 }
 
-function setupParts(){
+function setupParts(cfg){
   parts.forEach(p=>{ try{p.gain.disconnect()}catch(e){} });
   parts = osmd.Sheet.Instruments.map((inst,i)=>{
     const g = ac.createGain(); g.gain.value=.8; g.connect(master);
     let tr = 0; try{ if (typeof inst.Transpose==='number') tr = inst.Transpose; }catch(e){}
-    return {name: inst.Name || ('パート'+(i+1)), instr: guess(inst.Name), vol:.8, mute:false, gain:g, inst, tr};
+    const c = cfg && cfg[i];
+    return {name: inst.Name || ('パート'+(i+1)), instr: c ? c.instr : guess(inst.Name), vol: c ? c.vol : .8, mute: c ? c.mute : false, gain:g, inst, tr};
   });
   const opts = INSTR.map(x=>`<option value="${x.id}">${esc(x.ja)}</option>`).join('');
   $('parts').innerHTML = parts.map((p,i)=>`<div class="part">
@@ -266,12 +296,13 @@ function setupParts(){
     <label class="s"><input type="checkbox" id="mute${i}"> 消音</label>
     <div class="vol">音量 <input type="range" id="vol${i}" min="0" max="100" value="80" aria-label="${esc(p.name)}の音量"></div></div>`).join('');
   parts.forEach((p,i)=>{
-    $('ins'+i).value = p.instr; loadSF(p);
-    $('ins'+i).onchange = e => { p.instr = e.target.value; loadSF(p); };
-    $('vol'+i).oninput = e => { p.vol = e.target.value/100; applyGain(p); };
-    $('mute'+i).onchange = e => { p.mute = e.target.checked; applyGain(p); };
+    $('ins'+i).value = p.instr; $('vol'+i).value = Math.round(p.vol*100); $('mute'+i).checked = p.mute; applyGain(p); loadSF(p);
+    $('ins'+i).onchange = e => { p.instr = e.target.value; loadSF(p); saveCfg(); };
+    $('vol'+i).oninput = e => { p.vol = e.target.value/100; applyGain(p); saveCfg(); };
+    $('mute'+i).onchange = e => { p.mute = e.target.checked; applyGain(p); saveCfg(); };
   });
 }
+const saveCfg = () => { if (curItem) curItem.cfg = parts.map(p=>({instr:p.instr, vol:p.vol, mute:p.mute})); };
 const applyGain = p => { p.gain.gain.setTargetAtTime(p.mute?0:p.vol, ac.currentTime, .02); };
 
 function buildTimeline(){
@@ -282,7 +313,7 @@ function buildTimeline(){
   svgOff = {x:sR.left-cR.left, y:sR.top-cR.top}; svgW = sR.width; svgH = sR.height;
   const z = osmd.zoom;
   steps=[]; notes=[];
-  let prevTs=null, prevMin=.25, prevBpm=120, t=0, guard=0;
+  let prevTs=null, prevMin=.25, prevBpm=120, t=0, guard=0; const openTie = {};
   while (!it.EndReached && guard++ < 200000){
     const tsF = it.CurrentEnrolledTimestamp || it.currentEnrolledTimestamp || it.currentTimeStamp || it.CurrentSourceTimestamp;
     const ts = tsF ? tsF.RealValue : 0;
@@ -308,9 +339,16 @@ function buildTimeline(){
         const len = n.Length ? n.Length.RealValue : .25;
         if (len > 0) minLen = Math.min(minLen, len);
         if ((n.isRest && n.isRest()) || typeof n.halfTone !== 'number' || !n.Pitch) continue;
-        let tot = len;
-        if (n.NoteTie){ if (n.NoteTie.StartNote !== n) continue; try{ tot = n.NoteTie.Notes.reduce((s,x)=>s+x.Length.RealValue,0) || len; }catch(e){} }
-        notes.push({t, dur: tot*240/bpm, midi: n.halfTone + 12 + (parts[pi]?.tr||0), part: pi, vel: .8});
+        const midi = n.halfTone + 12 + (parts[pi]?.tr||0), key = pi+'|'+midi, sec = len*240/bpm;
+        if (n.NoteTie){
+          const o = openTie[key];
+          let isStart = true;
+          try{ isStart = n.NoteTie.StartNote ? n.NoteTie.StartNote === n : !o; }catch(e){ isStart = !o; }
+          if (!isStart && o){ o.dur = Math.max(o.dur, t + sec - o.t); continue; }   // タイの続き → 前の音を伸ばす
+          const nn = {t, dur: sec, midi, part: pi, vel: .8}; notes.push(nn); openTie[key] = nn; continue;
+        }
+        delete openTie[key];
+        notes.push({t, dur: sec, midi, part: pi, vel: .8});
       }
     }
     steps.push({t,x,y,h,endX});
@@ -360,9 +398,9 @@ function schedule(){
     if (!p) continue;
     const when = Math.max(startCtx + (n.t - startPos)/tf, ac.currentTime);
     if (useSF() && p.sf){
-      try{ const nd = p.sf.play(n.midi, when, {duration: n.dur/tf, gain: n.vel*1.6});
+      try{ const nd = sfPlay(p.sf, p, n.midi, when, n.dur/tf, n.vel);
         active.push({end: when + n.dur/tf + 1.5, stop(){ try{ nd.stop(); }catch(e){} }}); }catch(e){}
-    } else active.push(synthNote(IMAP[p.instr].s, p.gain, n.midi, when, n.dur/tf, n.vel));
+    } else active.push(synthNote(ac, IMAP[p.instr].s, p.gain, n.midi, when, n.dur/tf, n.vel));
   }
   const now = ac.currentTime; active = active.filter(a => a.end > now);
 }
@@ -401,31 +439,44 @@ function loop(){
 }
 
 // ---------- 動画書き出し ----------
-let svgImg=null, camY=null, rec=null, chunks=[], outBlob=null, outName='';
+const LEAD = .3, FPS = 30, TILE = 2048;
+let svgImg=null, tiles=[], tileSc=1, camY=null, rec=null, chunks=[], outBlob=null, outName='', cancelFlag=false, busy=false;
 const cv = $('prev'), cx = cv.getContext('2d');
 function loadSvgImage(){
   return new Promise((res,rej)=>{
     const svg = scoreEl.querySelector('svg').cloneNode(true);
     svg.setAttribute('xmlns','http://www.w3.org/2000/svg');
+    if (!svg.getAttribute('viewBox')) svg.setAttribute('viewBox', `0 0 ${svgW} ${svgH}`);
     svg.setAttribute('width', svgW); svg.setAttribute('height', svgH);
-    const bg = document.createElementNS('http://www.w3.org/2000/svg','rect');
-    bg.setAttribute('width','100%'); bg.setAttribute('height','100%'); bg.setAttribute('fill','#fff'); svg.insertBefore(bg, svg.firstChild);
     const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml'}));
     const img = new Image(); img.onload = ()=>res(img); img.onerror = rej; img.src = url;
   });
 }
+// 楽譜を一度だけ画像化して、毎フレームはそれを貼るだけにする（速く・ずれない）
+async function prepareImage(W){
+  svgImg = await loadSvgImage();
+  const mx = W*.025; tileSc = (W - mx*2)/svgW;
+  const fw = Math.ceil(svgW*tileSc), fh = Math.ceil(svgH*tileSc);
+  tiles = [];
+  for (let y0 = 0; y0 < fh; y0 += TILE){
+    const c = document.createElement('canvas'); c.width = fw; c.height = Math.min(TILE, fh - y0);
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0,0,c.width,c.height);
+    g.drawImage(svgImg, 0, -y0, svgW*tileSc, svgH*tileSc);
+    tiles.push({y0, c});
+  }
+}
 function drawFrame(pos){
-  const W = cv.width, H = cv.height, head = Math.round(H*.085), mx = W*.025;
+  const W = cv.width, H = cv.height, head = Math.round(H*.085), mx = W*.025, sc = tileSc;
   cx.fillStyle = '#fff'; cx.fillRect(0,0,W,H);
-  const sc = (W - mx*2)/svgW, p = playheadAt(pos);
-  if (svgImg && p){
+  const p = playheadAt(pos);
+  if (tiles.length && p){
     const viewH = H - head - H*.03;
     let target = p.y*sc - viewH*.3;
     target = Math.max(0, Math.min(target, svgH*sc - viewH));
     if (svgH*sc <= viewH) target = 0;
-    camY = camY === null ? target : camY + (target - camY)*.12;
-    const top = head - camY;
-    cx.drawImage(svgImg, mx, top, svgW*sc, svgH*sc);
+    camY = camY === null ? target : camY + (target - camY)*.15;
+    const top = Math.round(head - camY);
+    for (const t of tiles){ const dy = top + t.y0; if (dy + t.c.height < head || dy > H) continue; cx.drawImage(t.c, Math.round(mx), dy); }
     const lx = mx + p.x*sc, ly = top + p.y*sc, lh = p.h*sc;
     cx.fillStyle = 'rgba(215,38,61,.13)'; cx.fillRect(lx - W*.012, ly, W*.024, lh);
     cx.fillStyle = '#d7263d'; cx.fillRect(lx - Math.max(1.5,W/700), ly, Math.max(3,W/350), lh);
@@ -440,64 +491,187 @@ function drawFrame(pos){
   cx.fillStyle = '#e4e1da'; cx.fillRect(0,H-bh,W,bh);
   cx.fillStyle = '#d7263d'; cx.fillRect(0,H-bh,W*(totalTime?pos/totalTime:0),bh);
 }
+const tick = () => new Promise(r => setTimeout(r, 0));
+const canFast = () => 'VideoEncoder' in window && 'AudioEncoder' in window && 'VideoFrame' in window && 'OfflineAudioContext' in window && !!window.Mp4Muxer;
+
+// 音を「早送り」で作る（OfflineAudioContext）
+async function renderAudio(sr){
+  const len = Math.ceil((totalTime/tf + LEAD + 1.5)*sr);
+  const oc = new OfflineAudioContext(2, len, sr);
+  const comp = oc.createDynamicsCompressor(); comp.threshold.value=-14; comp.ratio.value=4;
+  const m = oc.createGain(); m.gain.value=.9; m.connect(comp); comp.connect(oc.destination);
+  const gs = parts.map(p=>{ const g = oc.createGain(); g.gain.value = p.mute ? 0 : p.vol; g.connect(m); return g; });
+  const pls = useSF() ? await Promise.all(parts.map((p,i)=>sfLoad(oc, GM[p.instr], gs[i]).catch(()=>null))) : parts.map(()=>null);
+  for (const n of notes){
+    const p = parts[n.part]; if (!p) continue;
+    const when = LEAD + n.t/tf, dur = n.dur/tf, pl = pls[n.part];
+    if (pl){ try{ sfPlay(pl, p, n.midi, when, dur, n.vel); continue; }catch(e){} }
+    synthNote(oc, IMAP[p.instr].s, gs[n.part], n.midi, when, dur, n.vel);
+  }
+  return await oc.startRendering();
+}
+async function fastExport(W, H, prog){
+  const sr = 48000;
+  let vcfg = null;
+  const cands = H > 800 ? ['avc1.640028','avc1.4d0028','avc1.42e028'] : ['avc1.42e01f','avc1.4d001f','avc1.640028'];
+  for (const c of cands){ const cfg = {codec:c, width:W, height:H, bitrate: H>800 ? 8e6 : 4e6, framerate:FPS};
+    try{ if ((await VideoEncoder.isConfigSupported(cfg)).supported){ vcfg = cfg; break; } }catch(e){} }
+  const acfg = {codec:'mp4a.40.2', sampleRate:sr, numberOfChannels:2, bitrate:160000};
+  let aok = false; try{ aok = (await AudioEncoder.isConfigSupported(acfg)).supported; }catch(e){}
+  if (!vcfg || !aok) throw new Error('nocodec');
+  prog('音を作っています…', 0);
+  const buf = await renderAudio(sr);
+  const muxer = new Mp4Muxer.Muxer({target: new Mp4Muxer.ArrayBufferTarget(), video:{codec:'avc', width:W, height:H},
+    audio:{codec:'aac', numberOfChannels:2, sampleRate:sr}, fastStart:'in-memory', firstTimestampBehavior:'offset'});
+  let err = null;
+  const ve = new VideoEncoder({output:(c,m)=>muxer.addVideoChunk(c,m), error:e=>{err=e}}); ve.configure(vcfg);
+  const ae = new AudioEncoder({output:(c,m)=>muxer.addAudioChunk(c,m), error:e=>{err=e}}); ae.configure(acfg);
+  const c0 = buf.getChannelData(0), c1 = buf.getChannelData(1), N = buf.length, B = 4096;
+  for (let off = 0; off < N; off += B){
+    const n = Math.min(B, N-off), d = new Float32Array(n*2);
+    d.set(c0.subarray(off, off+n), 0); d.set(c1.subarray(off, off+n), n);
+    const ad = new AudioData({format:'f32-planar', sampleRate:sr, numberOfFrames:n, numberOfChannels:2, timestamp:Math.round(off*1e6/sr), data:d});
+    ae.encode(ad); ad.close();
+    if (ae.encodeQueueSize > 20) await tick();
+  }
+  camY = null;
+  const frames = Math.ceil(buf.duration*FPS);
+  for (let i = 0; i < frames; i++){
+    if (err) throw err;
+    if (cancelFlag) throw new Error('cancel');
+    const sec = i/FPS, pos = Math.min(Math.max(0, sec - LEAD)*tf, totalTime);
+    drawFrame(pos);
+    const vf = new VideoFrame(cv, {timestamp: Math.round(sec*1e6), duration: Math.round(1e6/FPS)});
+    ve.encode(vf, {keyFrame: i % (FPS*2) === 0}); vf.close();
+    while (ve.encodeQueueSize > 6) await tick();
+    if (i % 10 === 0){ prog('映像を作っています…', i/frames); await tick(); }
+  }
+  await ve.flush(); await ae.flush();
+  if (err) throw err;
+  muxer.finalize();
+  return {blob: new Blob([muxer.target.buffer], {type:'video/mp4'}), ext:'mp4'};
+}
+
+// 早送りできないブラウザ用：実時間で録画
 function pickMime(){
   const ts = ['video/mp4;codecs="avc1.42E01E,mp4a.40.2"','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
   return ts.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
 }
-async function startExport(){
-  if (!loaded) return;
-  if (!window.MediaRecorder || !cv.captureStream){ setStatus('このブラウザは動画の書き出しに対応していません。'); return; }
+let rtDone = null;
+function realtimeExport(W, H, prog){
+  return new Promise((resolve, reject)=>{
+    if (!window.MediaRecorder || !cv.captureStream || !recDest){ reject(new Error('unsupported')); return; }
+    const mime = pickMime();
+    const stream = new MediaStream([...cv.captureStream(FPS).getVideoTracks(), ...recDest.stream.getAudioTracks()]);
+    try{ rec = new MediaRecorder(stream, mime ? {mimeType:mime, videoBitsPerSecond: W>1500?8e6:4e6} : undefined); }catch(e){ reject(e); return; }
+    chunks = [];
+    rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      exporting = null;
+      if (cancelFlag){ reject(new Error('cancel')); return; }
+      const type = rec.mimeType || mime || 'video/webm';
+      resolve({blob: new Blob(chunks, {type}), ext: type.includes('mp4') ? 'mp4' : 'webm'});
+    };
+    camY = null; drawFrame(0);
+    rec.start(500); exporting = 'rec';
+    prog('録画中…（曲の長さだけかかります）', 0);
+    rtDone = () => { pause(); let n = 0; const iv = setInterval(()=>{ drawFrame(totalTime); if (++n > 12){ clearInterval(iv); rec.stop(); } }, 70); };
+    const keep = setInterval(()=>{ if (!playing && exporting==='rec') drawFrame(curScorePos()); }, 100);
+    setTimeout(()=>{ clearInterval(keep); if (exporting === 'rec' && !cancelFlag) play(0); }, 500);
+  });
+}
+function finishExport(){ exporting = 'done'; if (rtDone) rtDone(); }
+
+// 今開いている楽譜を動画にする
+async function exportCurrent(prog){
   ensureAC(); stop();
-  if (!recDest){ setStatus('このブラウザは音の録音に対応していません。'); return; }
   const [W,H] = $('res').value.split('x').map(Number); cv.width = W; cv.height = H;
-  setStatus('準備中…');
-  try{ svgImg = await loadSvgImage(); }catch(e){ setStatus('楽譜画像の作成に失敗しました。'); return; }
-  camY = null; drawFrame(0);
-  const mime = pickMime();
-  const stream = new MediaStream([...cv.captureStream(30).getVideoTracks(), ...recDest.stream.getAudioTracks()]);
-  try{ rec = new MediaRecorder(stream, mime ? {mimeType:mime, videoBitsPerSecond: W>1500?8e6:4e6} : undefined); }
-  catch(e){ setStatus('録画を開始できませんでした。'); return; }
-  chunks = [];
-  rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
-  rec.onstop = () => {
-    const type = rec.mimeType || mime || 'video/webm';
-    const ok = exporting === 'done';
-    exporting = null; toggleExportUI(false);
-    if (!ok){ setStatus('書き出しを中止しました。'); return; }
-    outBlob = new Blob(chunks, {type});
-    outName = title.replace(/[\\/:*?"<>|]/g,'').slice(0,40) + (type.includes('mp4') ? '.mp4' : '.webm');
-    $('vid').src = URL.createObjectURL(outBlob);
-    $('out').style.display = 'block';
-    setStatus('完成しました（'+(outBlob.size/1048576).toFixed(1)+' MB）。下で確認して「動画を保存」を押してください。');
-  };
-  rec.start(500);
-  exporting = 'rec'; toggleExportUI(true);
-  setStatus('録画中… 終わるまでこの画面のままにしてください。');
-  const keep = setInterval(()=>{ if (exporting==='rec' && !playing) drawFrame(curScorePos()); }, 100);
-  setTimeout(()=>{ clearInterval(keep); if (exporting === 'rec') play(0); }, 500);
-}
-function finishExport(){
-  pause(); exporting = 'done';
-  let n = 0; const iv = setInterval(()=>{ drawFrame(totalTime); if (++n > 12){ clearInterval(iv); rec.stop(); } }, 70);
-}
-function cancelExport(){ if (!rec || !exporting) return; exporting = 'cancel'; pause(); try{ rec.stop(); }catch(e){} }
-function toggleExportUI(on){
-  $('export').disabled = on; $('cancel').style.display = on ? '' : 'none';
-  ['play','stop','pos','open','sample','zoom','tempo'].forEach(id=>$(id).disabled = on);
-  document.querySelectorAll('#parts select,#parts input').forEach(e=>e.disabled = on);
-}
-let downloads = null;
-window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(()=>{});
-async function saveVideo(){
-  if (!outBlob) return;
-  const note = $('saveNote');
-  if (downloads){
-    try{ await downloads.save({filename: outName, data: outBlob}); note.textContent = '保存しました。'; return; }
-    catch(e){ note.textContent = '保存がキャンセルされました。'; return; }
+  prog('準備中…', 0);
+  await prepareImage(W);
+  if (canFast()){
+    try{ return await fastExport(W, H, prog); }
+    catch(e){ if (e.message === 'cancel') throw e; console.warn(e); }
   }
-  try{ const a = document.createElement('a'); a.href = URL.createObjectURL(outBlob); a.download = outName; document.body.appendChild(a); a.click(); a.remove();
-    note.textContent = '保存できない場合は、上の動画の「…」メニューから保存してください。'; }
-  catch(e){ note.textContent = '上の動画の「…」メニューから保存してください。'; }
+  return await realtimeExport(W, H, prog);
+}
+const safeName = s => (s || '楽譜').replace(/[\\/:*?"<>|#&']/g,'').trim().slice(0,40) || '楽譜';
+async function exportOne(){
+  if (!loaded || busy) return;
+  busy = true; cancelFlag = false; toggleExportUI(true); $('out').style.display = 'none';
+  try{
+    const r = await exportCurrent((msg, f) => setStatus(msg + (f ? ` ${Math.round(f*100)}%` : '')));
+    outBlob = r.blob; outName = safeName(title) + '.' + r.ext;
+    $('vid').src = URL.createObjectURL(outBlob); $('out').style.display = 'block'; $('saveNote').textContent = '';
+    setStatus('完成しました（' + (outBlob.size/1048576).toFixed(1) + ' MB）。確認して「動画を保存」を押してください。');
+  }catch(e){ setStatus(e.message === 'cancel' ? '書き出しを中止しました。' : '書き出しに失敗しました。'); console.error(e); }
+  busy = false; toggleExportUI(false);
+}
+function cancelExport(){
+  cancelFlag = true;
+  if (exporting === 'rec'){ pause(); try{ rec.stop(); }catch(e){} }
+}
+function toggleExportUI(on){
+  $('export').disabled = on || !loaded; $('cancel').style.display = on ? '' : 'none';
+  $('runAll').disabled = on || !queue.length;
+  ['play','stop','pos','open','sample','zoom','tempo','res','addMany','sndMode'].forEach(id=>$(id).disabled = on);
+  document.querySelectorAll('#parts select,#parts input,#queue button').forEach(e=>e.disabled = on);
+}
+
+// ---------- 保存 ----------
+let downloads = null;
+try{ window.claude?.use?.('downloads').then(d => { downloads = d; }).catch(()=>{}); }catch(e){}
+async function saveBlob(blob, name, noteEl){
+  if (!blob) return;
+  const say = t => { if (noteEl) noteEl.textContent = t; };
+  if (downloads){
+    try{ await downloads.save({filename: name, data: blob}); say('保存しました。'); return; }catch(e){ say('保存がキャンセルされました。'); return; }
+  }
+  try{ const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    say('保存できない場合は、上の動画のメニューから保存してください。'); }
+  catch(e){ say('上の動画のメニューから保存してください。'); }
+}
+
+// ---------- まとめて書き出し ----------
+const queue = [];
+function renderQueue(){
+  const q = $('queue'); if (!q) return;
+  q.innerHTML = queue.map((it,i)=>`<div class="q${it === curItem ? ' cur' : ''}">
+    <button class="qn" data-a="open" data-i="${i}">${esc(it.name)}</button>
+    ${it.blob ? `<button class="sm pri" data-a="save" data-i="${i}">保存</button>` : '<span></span>'}
+    <button class="sm" data-a="del" data-i="${i}" aria-label="${esc(it.name)}を外す">✕</button>
+    <div class="qs">${esc(it.status)}</div></div>`).join('');
+  $('runAll').disabled = busy || !queue.length;
+}
+function readFile(f){
+  return new Promise((res, rej)=>{ const rd = new FileReader(); rd.onload = () => res(rd.result); rd.onerror = rej;
+    /\.mxl$/i.test(f.name) ? rd.readAsBinaryString(f) : rd.readAsText(f); });
+}
+async function openItem(it){
+  if (!it.content){ try{ it.content = await readFile(it.file); }catch(e){ it.status = '読み込めませんでした'; renderQueue(); return false; } }
+  await loadScore(it.content, it.name, it);
+  if (!loaded || curItem !== it) return false;
+  // 高音質音源の読み込みを少し待つ
+  if (useSF()) for (let k = 0; k < 60 && parts.some(p => !p.sf && !p.sfFail); k++) await new Promise(r => setTimeout(r, 250));
+  return true;
+}
+async function runAll(){
+  if (busy || !queue.length) return;
+  busy = true; cancelFlag = false; toggleExportUI(true);
+  let done = 0;
+  for (const it of queue){
+    if (cancelFlag) break;
+    if (it.blob) continue;
+    it.status = '開いています…'; renderQueue(); toggleExportUI(true);
+    if (!(await openItem(it))){ it.status = it.status === '開いています…' ? '楽譜を読めませんでした' : it.status; renderQueue(); continue; }
+    try{
+      const r = await exportCurrent((msg, f) => { it.status = msg + (f ? ` ${Math.round(f*100)}%` : ''); const el = document.querySelector(`#queue .q:nth-child(${queue.indexOf(it)+1}) .qs`); if (el) el.textContent = it.status; setStatus(it.name + '：' + it.status); });
+      it.blob = r.blob; it.out = safeName(title) + '.' + r.ext; it.status = '完成（' + (r.blob.size/1048576).toFixed(1) + ' MB）'; done++;
+      if ($('autoSave').checked) saveBlob(it.blob, it.out, null);
+    }catch(e){ it.status = e.message === 'cancel' ? '中止しました' : '失敗しました'; console.error(e); }
+    renderQueue(); toggleExportUI(true);
+  }
+  busy = false; toggleExportUI(false); renderQueue();
+  setStatus(cancelFlag ? 'まとめて書き出しを中止しました。' : `まとめて書き出しが終わりました（${done}曲）。`);
 }
 
 // ---------- サンプル（きらきら星） ----------
@@ -515,7 +689,7 @@ function sampleXML(){
 // ---------- イベント ----------
 function setStatus(s){ $('status').textContent = s; }
 $('open').onclick = () => { ensureAC(); $('file').click(); };
-$('file').onchange = e => {
+$('file').onchange = e => { curItem = null;
   const f = e.target.files[0]; if (!f) return;
   const rd = new FileReader();
   const isMxl = /\.mxl$/i.test(f.name);
@@ -533,10 +707,21 @@ $('tempo').oninput = e => {
   if (playing){ const p = curScorePos(); pause(); tf = v/100; play(p); } else { tf = v/100; if (loaded) showPos(curPos); }
 };
 $('zoom').onchange = () => { if (!loaded) return; const was = playing, p = curScorePos(); pause(); render(); was ? play(p) : showPos(p); };
-$('export').onclick = startExport;
+$('export').onclick = exportOne;
 $('sndMode').onchange = () => { ensureAC(); parts.forEach(loadSF); sfStatus(); };
 $('cancel').onclick = cancelExport;
-$('save').onclick = saveVideo;
+$('save').onclick = () => saveBlob(outBlob, outName, $('saveNote'));
+$('addMany').onclick = () => { ensureAC(); $('files2').click(); };
+$('files2').onchange = e => { [...e.target.files].forEach(f => queue.push({file:f, name:f.name.replace(/\.(musicxml|xml|mxl)$/i,''), status:'待機中'})); e.target.value=''; renderQueue(); };
+$('runAll').onclick = runAll;
+$('queue').onclick = e => {
+  const b = e.target.closest('button'); if (!b || busy) return;
+  const it = queue[+b.dataset.i]; if (!it) return;
+  if (b.dataset.a === 'open') openItem(it);
+  else if (b.dataset.a === 'save') saveBlob(it.blob, it.out, null);
+  else if (b.dataset.a === 'del'){ queue.splice(+b.dataset.i,1); if (curItem === it) curItem = null; renderQueue(); }
+};
+$('modeNote').textContent = canFast() ? '早送りで作ります（曲の長さより短い時間でできます）。今のテンポ・音色・音量で作ります。' : 'このブラウザでは早送りで作れないため、曲の長さと同じ時間をかけて録画します。途中で画面を切り替えないでください。';
 scoreEl.addEventListener('click', e => {
   if (!loaded || exporting || !steps.length) return;
   const r = scoreEl.querySelector('svg').getBoundingClientRect();
