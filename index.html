@@ -99,6 +99,11 @@ aside{display:grid;gap:16px;align-content:start}
         <button class="rec" id="export" disabled>● 書き出し開始</button>
         <button id="cancel" style="display:none">中止</button>
       </div>
+      <div class="exrow" style="margin-top:10px">
+        <label class="s">メトロノーム <select id="metro"><option value="none">なし</option><option value="4">4分音符</option><option value="8">8分音符</option></select></label>
+        <label class="s">音量 <input type="range" id="metroVol" min="0" max="100" value="70" style="width:90px" aria-label="メトロノームの音量"></label>
+      </div>
+      <p class="note">1拍目は高い音、8分音符の裏拍は小さい音で鳴ります。ふつうの再生にも入るので、書き出す前に確かめられます。</p>
       <p class="note" id="modeNote"></p>
       <canvas id="prev" width="1280" height="720"></canvas>
       <div id="status"></div>
@@ -208,13 +213,14 @@ const GUESS = [
 ];
 const guess = n => { for (const [re,id] of GUESS) if (re.test(n||'')) return id; return 'piano'; };
 
-let ac=null, master=null, recDest=null;
+let ac=null, master=null, recDest=null, metroOut=null;
 function ensureAC(){
   if (!ac){
     ac = new (window.AudioContext||window.webkitAudioContext)();
     const comp = ac.createDynamicsCompressor(); comp.threshold.value=-14; comp.ratio.value=4;
     master = ac.createGain(); master.gain.value=.9; master.connect(comp); comp.connect(ac.destination);
-    try { recDest = ac.createMediaStreamDestination(); comp.connect(recDest); } catch(e){}
+    metroOut = ac.createGain(); metroOut.connect(ac.destination);
+    try { recDest = ac.createMediaStreamDestination(); comp.connect(recDest); metroOut.connect(recDest); } catch(e){}
   }
   if (ac.state === 'suspended') ac.resume();
 }
@@ -249,7 +255,32 @@ function synthNote(ctx, p, dest, midi, when, dur, vel){
     oscs.forEach(o=>{ try{o.stop(ctx.currentTime+.05)}catch(e){} }); } };
 }
 
+// ---------- メトロノーム ----------
+const metroMode = () => $('metro').value;
+const metroVol = () => $('metroVol').value/100;
+function metroClicks(){
+  const mode = metroMode(); if (mode === 'none') return [];
+  const div = mode === '8' ? 8 : 4, out = [];
+  measures.forEach((m, i) => {
+    const end = i + 1 < measures.length ? measures[i+1].t : totalTime, st = 240/m.bpm/div;
+    for (let k = 0; ; k++){
+      const tt = m.t + k*st; if (tt > end - 1e-3) break;
+      out.push({t: tt, lvl: k === 0 ? 2 : (div === 8 && k % 2 === 1) ? 0 : 1});
+    }
+  });
+  return out;
+}
+function clickNote(ctx, dest, when, lvl, vol){
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.type = 'sine'; o.frequency.value = [1000, 1300, 1900][lvl];
+  const pk = [.22, .4, .6][lvl]*vol;
+  g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(pk, when + .002); g.gain.exponentialRampToValueAtTime(.0005, when + .05);
+  o.connect(g); g.connect(dest); o.start(when); o.stop(when + .07);
+  return {end: when + .07, stop(){ try{ o.stop(); }catch(e){} }};
+}
+
 // ---------- 楽譜 ----------
+let measures=[];
 let osmd=null, parts=[], notes=[], steps=[], totalTime=0, title='楽譜', svgOff={x:0,y:0}, svgW=0, svgH=0, ph=null, loaded=false;
 const scoreEl = $('score');
 $('zoom').value = innerWidth < 700 ? '0.5' : '0.7';
@@ -312,7 +343,7 @@ function buildTimeline(){
   const sR = svg.getBoundingClientRect(), cR = scoreEl.getBoundingClientRect();
   svgOff = {x:sR.left-cR.left, y:sR.top-cR.top}; svgW = sR.width; svgH = sR.height;
   const z = osmd.zoom;
-  steps=[]; notes=[];
+  steps=[]; notes=[]; measures=[]; let lastMi = null;
   let prevTs=null, prevMin=.25, prevBpm=120, t=0, guard=0; const openTie = {};
   while (!it.EndReached && guard++ < 200000){
     const tsF = it.CurrentEnrolledTimestamp || it.currentEnrolledTimestamp || it.currentTimeStamp || it.CurrentSourceTimestamp;
@@ -352,6 +383,8 @@ function buildTimeline(){
       }
     }
     steps.push({t,x,y,h,endX});
+    const mi = it.CurrentMeasureIndex;
+    if (mi !== lastMi){ measures.push({t, bpm}); lastMi = mi; }
     prevTs = ts; prevBpm = bpm; prevMin = minLen === Infinity ? .25 : minLen;
     c.next();
   }
@@ -375,6 +408,7 @@ function playheadAt(pos){
 }
 
 // ---------- 再生 ----------
+let clicks=[], cIdx=0;
 let playing=false, curPos=0, startPos=0, startCtx=0, schedIdx=0, timer=null, tf=1, lastY=null, exporting=null;
 const curScorePos = () => playing ? startPos + (ac.currentTime - startCtx)*tf : curPos;
 
@@ -386,6 +420,7 @@ function play(from){
   if (startPos >= totalTime - .01) startPos = 0;
   startCtx = ac.currentTime + .12;
   schedIdx = notes.findIndex(n => n.t >= startPos - 1e-6); if (schedIdx < 0) schedIdx = notes.length;
+  clicks = metroClicks(); cIdx = clicks.findIndex(c => c.t >= startPos - 1e-6); if (cIdx < 0) cIdx = clicks.length;
   playing = true; lastY = null;
   schedule(); timer = setInterval(schedule, 40);
   $('play').textContent = '❚❚ 一時停止';
@@ -401,6 +436,10 @@ function schedule(){
       try{ const nd = sfPlay(p.sf, p, n.midi, when, n.dur/tf, n.vel);
         active.push({end: when + n.dur/tf + 1.5, stop(){ try{ nd.stop(); }catch(e){} }}); }catch(e){}
     } else active.push(synthNote(ac, IMAP[p.instr].s, p.gain, n.midi, when, n.dur/tf, n.vel));
+  }
+  while (cIdx < clicks.length && clicks[cIdx].t < ahead){
+    const c = clicks[cIdx++];
+    active.push(clickNote(ac, metroOut, Math.max(startCtx + (c.t - startPos)/tf, ac.currentTime), c.lvl, metroVol()));
   }
   const now = ac.currentTime; active = active.filter(a => a.end > now);
 }
@@ -512,6 +551,7 @@ async function renderAudio(sr, forceSynth){
   const m = oc.createGain(); m.gain.value=.9; m.connect(comp); comp.connect(oc.destination);
   const gs = parts.map(p=>{ const g = oc.createGain(); g.gain.value = p.mute ? 0 : p.vol; g.connect(m); return g; });
   const pls = (useSF() && !forceSynth) ? await Promise.all(parts.map((p,i)=>sfLoad(oc, GM[p.instr], gs[i]).catch(()=>null))) : parts.map(()=>null);
+  for (const c of metroClicks()) clickNote(oc, oc.destination, LEAD + c.t/tf, c.lvl, metroVol());
   for (const n of notes){
     const p = parts[n.part]; if (!p) continue;
     const when = LEAD + n.t/tf, dur = n.dur/tf, pl = pls[n.part];
@@ -749,7 +789,7 @@ function cancelExport(){
 function toggleExportUI(on){
   $('export').disabled = on || !loaded; $('cancel').style.display = on ? '' : 'none';
   $('runAll').disabled = on || !queue.length;
-  ['play','stop','pos','open','sample','zoom','tempo','res','addMany','sndMode'].forEach(id=>$(id).disabled = on);
+  ['play','stop','pos','open','sample','zoom','tempo','res','addMany','sndMode','metro','metroVol'].forEach(id=>$(id).disabled = on);
   document.querySelectorAll('#parts select,#parts input,#queue button').forEach(e=>e.disabled = on);
 }
 
@@ -850,6 +890,7 @@ $('save').onclick = () => saveBlob(outBlob, outName, $('saveNote'));
 $('addMany').onclick = () => { ensureAC(); $('files2').click(); };
 $('files2').onchange = e => { [...e.target.files].forEach(f => queue.push({file:f, name:f.name.replace(/\.(musicxml|xml|mxl)$/i,''), status:'待機中'})); e.target.value=''; renderQueue(); };
 $('runAll').onclick = runAll;
+$('metro').onchange = () => { if (playing){ const p = curScorePos(); pause(); play(p); } };
 $('queue').onclick = e => {
   const b = e.target.closest('button'); if (!b || busy) return;
   const it = queue[+b.dataset.i]; if (!it) return;
