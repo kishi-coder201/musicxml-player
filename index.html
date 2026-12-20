@@ -495,13 +495,23 @@ const tick = () => new Promise(r => setTimeout(r, 0));
 const canFast = () => 'VideoEncoder' in window && 'AudioEncoder' in window && 'VideoFrame' in window && 'OfflineAudioContext' in window && !!window.Mp4Muxer;
 
 // 音を「早送り」で作る（OfflineAudioContext）
-async function renderAudio(sr){
+function peakOf(buf){
+  let m = 0;
+  for (let c = 0; c < buf.numberOfChannels; c++){ const d = buf.getChannelData(c); for (let i = 0; i < d.length; i += 7){ const v = Math.abs(d[i]); if (v > m) m = v; } }
+  return m;
+}
+// 書き出した動画から音を取り出して、本当に鳴っているか確かめる（調べられない時は null）
+async function checkBlobAudio(blob){
+  try{ ensureAC(); const ab = await blob.arrayBuffer(); const dec = await ac.decodeAudioData(ab); return peakOf(dec); }catch(e){ return null; }
+}
+let lastInfo = '';
+async function renderAudio(sr, forceSynth){
   const len = Math.ceil((totalTime/tf + LEAD + 1.5)*sr);
   const oc = new OfflineAudioContext(2, len, sr);
   const comp = oc.createDynamicsCompressor(); comp.threshold.value=-14; comp.ratio.value=4;
   const m = oc.createGain(); m.gain.value=.9; m.connect(comp); comp.connect(oc.destination);
   const gs = parts.map(p=>{ const g = oc.createGain(); g.gain.value = p.mute ? 0 : p.vol; g.connect(m); return g; });
-  const pls = useSF() ? await Promise.all(parts.map((p,i)=>sfLoad(oc, GM[p.instr], gs[i]).catch(()=>null))) : parts.map(()=>null);
+  const pls = (useSF() && !forceSynth) ? await Promise.all(parts.map((p,i)=>sfLoad(oc, GM[p.instr], gs[i]).catch(()=>null))) : parts.map(()=>null);
   for (const n of notes){
     const p = parts[n.part]; if (!p) continue;
     const when = LEAD + n.t/tf, dur = n.dur/tf, pl = pls[n.part];
@@ -520,7 +530,9 @@ async function fastExport(W, H, prog){
   let aok = false; try{ aok = (await AudioEncoder.isConfigSupported(acfg)).supported; }catch(e){}
   if (!vcfg || !aok) throw new Error('nocodec');
   prog('音を作っています…', 0);
-  const buf = await renderAudio(sr);
+  let buf = await renderAudio(sr, false);
+  if (peakOf(buf) < 1e-4){ prog('高音質音源で音が作れなかったので、簡易シンセで作り直しています…', 0); buf = await renderAudio(sr, true); }
+  if (peakOf(buf) < 1e-4) throw new Error('noaudio');
   const muxer = new Mp4Muxer.Muxer({target: new Mp4Muxer.ArrayBufferTarget(), video:{codec:'avc', width:W, height:H},
     audio:{codec:'aac', numberOfChannels:2, sampleRate:sr}, fastStart:'in-memory', firstTimestampBehavior:'offset'});
   let err = null;
@@ -549,7 +561,12 @@ async function fastExport(W, H, prog){
   await ve.flush(); await ae.flush();
   if (err) throw err;
   muxer.finalize();
-  return {blob: new Blob([muxer.target.buffer], {type:'video/mp4'}), ext:'mp4'};
+  const blob = new Blob([muxer.target.buffer], {type:'video/mp4'});
+  prog('音が入っているか確認中…', 1);
+  const pk = await checkBlobAudio(blob);
+  if (pk !== null && pk < 1e-4) throw new Error('silentEnc');
+  lastInfo = '早送り方式' + (pk === null ? '' : '・音あり');
+  return {blob, ext:'mp4'};
 }
 
 // 早送りできないブラウザ用：実時間で録画
@@ -573,6 +590,7 @@ function realtimeExport(W, H, prog){
       resolve({blob: new Blob(chunks, {type}), ext: type.includes('mp4') ? 'mp4' : 'webm'});
     };
     camY = null; drawFrame(0);
+    if (ac.state !== 'running') ac.resume();
     rec.start(500); exporting = 'rec';
     prog('録画中…（曲の長さだけかかります）', 0);
     rtDone = () => { pause(); let n = 0; const iv = setInterval(()=>{ drawFrame(totalTime); if (++n > 12){ clearInterval(iv); rec.stop(); } }, 70); };
@@ -590,9 +608,14 @@ async function exportCurrent(prog){
   await prepareImage(W);
   if (canFast()){
     try{ return await fastExport(W, H, prog); }
-    catch(e){ if (e.message === 'cancel') throw e; console.warn(e); }
+    catch(e){ if (e.message === 'cancel') throw e; console.warn('fast export failed:', e); }
   }
-  return await realtimeExport(W, H, prog);
+  ensureAC();
+  const r = await realtimeExport(W, H, prog);
+  const pk = await checkBlobAudio(r.blob);
+  lastInfo = '録画方式' + (pk === null ? '' : pk < 1e-4 ? '・音が入っていません' : '・音あり');
+  r.silent = pk !== null && pk < 1e-4;
+  return r;
 }
 const safeName = s => (s || '楽譜').replace(/[\\/:*?"<>|#&']/g,'').trim().slice(0,40) || '楽譜';
 async function exportOne(){
@@ -602,7 +625,8 @@ async function exportOne(){
     const r = await exportCurrent((msg, f) => setStatus(msg + (f ? ` ${Math.round(f*100)}%` : '')));
     outBlob = r.blob; outName = safeName(title) + '.' + r.ext;
     $('vid').src = URL.createObjectURL(outBlob); $('out').style.display = 'block'; $('saveNote').textContent = '';
-    setStatus('完成しました（' + (outBlob.size/1048576).toFixed(1) + ' MB）。確認して「動画を保存」を押してください。');
+    setStatus(r.silent ? 'できましたが、このブラウザでは音が録音されませんでした（' + lastInfo + '）。PCのChromeで書き出すと音が入ります。'
+      : '完成しました（' + (outBlob.size/1048576).toFixed(1) + ' MB・' + lastInfo + '）。確認して「動画を保存」を押してください。');
   }catch(e){ setStatus(e.message === 'cancel' ? '書き出しを中止しました。' : '書き出しに失敗しました。'); console.error(e); }
   busy = false; toggleExportUI(false);
 }
@@ -665,7 +689,7 @@ async function runAll(){
     if (!(await openItem(it))){ it.status = it.status === '開いています…' ? '楽譜を読めませんでした' : it.status; renderQueue(); continue; }
     try{
       const r = await exportCurrent((msg, f) => { it.status = msg + (f ? ` ${Math.round(f*100)}%` : ''); const el = document.querySelector(`#queue .q:nth-child(${queue.indexOf(it)+1}) .qs`); if (el) el.textContent = it.status; setStatus(it.name + '：' + it.status); });
-      it.blob = r.blob; it.out = safeName(title) + '.' + r.ext; it.status = '完成（' + (r.blob.size/1048576).toFixed(1) + ' MB）'; done++;
+      it.blob = r.blob; it.out = safeName(title) + '.' + r.ext; it.status = (r.silent ? '音なしでできました（' : '完成（') + (r.blob.size/1048576).toFixed(1) + ' MB・' + lastInfo + '）'; done++;
       if ($('autoSave').checked) saveBlob(it.blob, it.out, null);
     }catch(e){ it.status = e.message === 'cancel' ? '中止しました' : '失敗しました'; console.error(e); }
     renderQueue(); toggleExportUI(true);
