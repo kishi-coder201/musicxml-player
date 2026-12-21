@@ -30,6 +30,13 @@ header p{margin:6px auto 0;max-width:1240px;opacity:.85;font-size:15px}
 .seek{display:flex;gap:10px;align-items:center;flex:1 1 260px}
 .seek input{flex:1}
 .time{font-variant-numeric:tabular-nums;color:var(--mute);font-size:14px;white-space:nowrap}
+span.s{font-size:14px;color:var(--mute)}
+.tempoRow{padding-top:0;gap:6px}
+.tb{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}
+.tb button,.tempoRow .step{min-height:40px;padding:0 10px;font-size:15px;flex:none}
+.tb button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+#tempoV{min-width:3.2em;text-align:center;font-variant-numeric:tabular-nums}
+#tempo{flex:1 1 120px;max-width:220px}
 label.s{display:flex;align-items:center;gap:6px;font-size:14px;color:var(--mute)}
 #file{display:none}
 </style>
@@ -45,8 +52,16 @@ label.s{display:flex;align-items:center;gap:6px;font-size:14px;color:var(--mute)
     <button class="pri" id="play" disabled>▶ 再生</button>
     <button id="stop" disabled>■</button>
     <div class="seek"><input type="range" id="pos" min="0" max="1000" value="0" disabled aria-label="再生位置"><span class="time" id="time">0:00 / 0:00</span></div>
-    <label class="s">テンポ <input type="range" id="tempo" min="40" max="160" value="100" style="width:90px"> <span id="tempoV">100%</span></label>
     <label class="s">表示 <select id="zoom"><option value="0.5">小</option><option value="0.7">中</option><option value="0.9">大</option><option value="1.1">特大</option></select></label>
+  </div>
+  <div class="row tempoRow">
+    <span class="s">テンポ</span>
+    <div class="tb" id="tempoBtns"></div>
+    <button class="step" id="tDown" aria-label="テンポを5%遅く">−5</button>
+    <strong id="tempoV">100%</strong>
+    <button class="step" id="tUp" aria-label="テンポを5%速く">＋5</button>
+    <span class="time" id="bpmV"></span>
+    <input type="range" id="tempo" min="30" max="200" value="100" aria-label="テンポ（%）">
   </div>
 </div>
 
@@ -158,9 +173,97 @@ const INSTR = [
   {id:'glock', ja:'鉄琴（グロッケン）', s:{w:'sine',a:.001,d:1.6,s:0,r:.3,perc:1,h:[['sine',2.76,.3],['sine',5.4,.12]]}},
   {id:'musicbox', ja:'オルゴール', s:{w:'sine',a:.001,d:1.2,s:0,r:.3,perc:1,h:[['sine',4,.2],['sine',6.9,.06]]}},
   {id:'synth', ja:'シンセ', s:{w:'square',a:.01,d:.1,s:.8,r:.1,lp:8}},
+  {id:'timpani', ja:'ティンパニ', s:{w:'sine',a:.004,d:1.6,s:0,r:.3,perc:1,h:[['sine',1.5,.25],['sine',2,.12]]}},
 ];
-const GM = {"piano": "acoustic_grand_piano", "epiano": "electric_piano_1", "organ": "church_organ", "recorder": "recorder", "flute": "flute", "clarinet": "clarinet", "oboe": "oboe", "sax": "alto_sax", "trumpet": "trumpet", "trombone": "trombone", "horn": "french_horn", "tuba": "tuba", "violin": "violin", "viola": "viola", "cello": "cello", "contrabass": "contrabass", "strings": "string_ensemble_1", "choir": "choir_aahs", "guitar": "acoustic_guitar_nylon", "ebass": "acoustic_bass", "marimba": "marimba", "xylo": "xylophone", "glock": "glockenspiel", "musicbox": "music_box", "synth": "lead_1_square"};
+const GM = {"piano": "acoustic_grand_piano", "epiano": "electric_piano_1", "organ": "church_organ", "recorder": "recorder", "flute": "flute", "clarinet": "clarinet", "oboe": "oboe", "sax": "alto_sax", "trumpet": "trumpet", "trombone": "trombone", "horn": "french_horn", "tuba": "tuba", "violin": "violin", "viola": "viola", "cello": "cello", "contrabass": "contrabass", "strings": "string_ensemble_1", "choir": "choir_aahs", "guitar": "acoustic_guitar_nylon", "ebass": "acoustic_bass", "marimba": "marimba", "xylo": "xylophone", "glock": "glockenspiel", "musicbox": "music_box", "synth": "lead_1_square", "timpani": "timpani"};
+// ---------- 打楽器（ブラウザ内で合成） ----------
+const DRUMS = [
+  {id:'kit', ja:'ドラムセット（楽譜の位置で打ち分け）', drum:'kit'},
+  {id:'snare', ja:'スネアドラム（小太鼓）', drum:'snare'},
+  {id:'kick', ja:'バスドラム（大太鼓）', drum:'kick'},
+  {id:'crash', ja:'クラッシュシンバル', drum:'crash'},
+  {id:'ride', ja:'ライドシンバル', drum:'ride'},
+  {id:'cymbals', ja:'合わせシンバル', drum:'cymbals'},
+  {id:'hihat', ja:'ハイハット（クローズ）', drum:'hihat'},
+  {id:'hihatOpen', ja:'ハイハット（オープン）', drum:'hihatOpen'},
+  {id:'toms', ja:'タム（音の高さで3種類）', drum:'toms'},
+  {id:'tambourine', ja:'タンバリン', drum:'tambourine'},
+  {id:'triangle', ja:'トライアングル', drum:'triangle'},
+  {id:'woodblock', ja:'ウッドブロック', drum:'woodblock'},
+  {id:'castanets', ja:'カスタネット', drum:'castanets'},
+  {id:'claves', ja:'クラベス', drum:'claves'},
+  {id:'cowbell', ja:'カウベル', drum:'cowbell'},
+  {id:'clap', ja:'ハンドクラップ（手拍子）', drum:'clap'},
+  {id:'shaker', ja:'シェイカー', drum:'shaker'},
+  {id:'bongo', ja:'ボンゴ', drum:'bongo'},
+];
+// ドラム譜の位置 → 楽器（一般的な書き方）
+const KIT = {62:'hhPedal',64:'kick',65:'kick',67:'tomFloor',69:'tomFloor',71:'tomLow',72:'snare',74:'tomMid',76:'tomHigh',77:'ride',79:'hihat',81:'crash',83:'crash',84:'crash'};
+const kitOf = m => KIT[m] || (m < 64 ? 'kick' : m > 81 ? 'crash' : 'snare');
+const noiseCache = new WeakMap();
+function noiseBuf(ctx){
+  let b = noiseCache.get(ctx); if (b) return b;
+  b = ctx.createBuffer(1, ctx.sampleRate*2, ctx.sampleRate); const d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1;
+  noiseCache.set(ctx, b); return b;
+}
+function drumHit(ctx, dest, kind, midi, when, vel){
+  if (kind === 'kit') kind = kitOf(midi);
+  if (kind === 'toms') kind = midi >= 74 ? 'tomHigh' : midi >= 69 ? 'tomMid' : 'tomFloor';
+  const out = ctx.createGain(); out.gain.value = vel*1.1; out.connect(dest);
+  const nodes = []; let end = when;
+  const env = (g, pk, a, d) => { g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(pk, when + a); g.gain.exponentialRampToValueAtTime(.0008, when + a + d); end = Math.max(end, when + a + d + .02); };
+  const noise = (type, f, q, pk, d, at = 0) => {
+    const s = ctx.createBufferSource(); s.buffer = noiseBuf(ctx);
+    const fl = ctx.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+    const g = ctx.createGain(); s.connect(fl); fl.connect(g); g.connect(out);
+    const w = when + at; g.gain.setValueAtTime(0, w); g.gain.linearRampToValueAtTime(pk, w + .002); g.gain.exponentialRampToValueAtTime(.0008, w + d);
+    end = Math.max(end, w + d + .02); s.start(w, Math.random()); nodes.push(s);
+  };
+  const tone = (type, f0, f1, pk, d, pd = .1) => {
+    const o = ctx.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, when);
+    if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, when + pd);
+    const g = ctx.createGain(); o.connect(g); g.connect(out); env(g, pk, .002, d); o.start(when); nodes.push(o);
+  };
+  switch (kind){
+    case 'kick': tone('sine', 150, 45, .9, .4, .12); noise('lowpass', 900, .7, .12, .03); break;
+    case 'snare': tone('triangle', 200, 160, .35, .1, .05); noise('highpass', 1400, .7, .5, .2); noise('bandpass', 3500, 1, .2, .15); break;
+    case 'hihat': noise('highpass', 7500, .7, .35, .05); break;
+    case 'hhPedal': noise('highpass', 7000, .7, .25, .04); break;
+    case 'hihatOpen': noise('highpass', 7000, .7, .3, .35); break;
+    case 'crash': noise('highpass', 4000, .5, .45, 1.6); noise('bandpass', 6500, .8, .2, .9); break;
+    case 'ride': noise('highpass', 6500, .7, .2, .7); tone('sine', 5200, 5200, .05, .5); break;
+    case 'cymbals': noise('highpass', 3000, .5, .55, 2.2); noise('bandpass', 5500, .6, .25, 1.4); break;
+    case 'tomHigh': tone('sine', 260, 190, .7, .35, .15); noise('lowpass', 2000, .7, .08, .05); break;
+    case 'tomMid': tone('sine', 190, 140, .7, .4, .15); noise('lowpass', 1800, .7, .08, .05); break;
+    case 'tomLow': tone('sine', 150, 110, .75, .45, .15); noise('lowpass', 1500, .7, .08, .05); break;
+    case 'tomFloor': tone('sine', 110, 80, .8, .5, .15); noise('lowpass', 1200, .7, .08, .05); break;
+    case 'tambourine': noise('highpass', 6000, .7, .3, .22); noise('bandpass', 9000, 3, .25, .18, .015); tone('triangle', 230, 200, .1, .05); break;
+    case 'triangle': tone('sine', 4200, 4200, .25, 2.2); tone('sine', 6600, 6600, .12, 1.5); tone('sine', 9100, 9100, .06, 1); break;
+    case 'woodblock': tone('sine', 1000, 950, .6, .07, .02); noise('bandpass', 1500, 4, .15, .03); break;
+    case 'castanets': noise('bandpass', 2800, 3, .5, .04); noise('bandpass', 3200, 3, .35, .04, .018); break;
+    case 'claves': tone('sine', 2500, 2450, .55, .08, .02); break;
+    case 'cowbell': tone('square', 540, 540, .18, .35); tone('square', 800, 800, .14, .3); break;
+    case 'clap': [0, .011, .022].forEach(t => noise('bandpass', 1200, 1.5, .45, .02 + (t > .02 ? .14 : 0), t)); break;
+    case 'shaker': { const s = ctx.createBufferSource(); s.buffer = noiseBuf(ctx); const fl = ctx.createBiquadFilter(); fl.type = 'highpass'; fl.frequency.value = 5000;
+      const g = ctx.createGain(); s.connect(fl); fl.connect(g); g.connect(out); g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(.25, when + .03); g.gain.exponentialRampToValueAtTime(.0008, when + .12);
+      s.start(when, Math.random()); nodes.push(s); end = when + .14; break; }
+    case 'bongo': { const hi = midi >= 72; tone('sine', hi ? 420 : 300, hi ? 380 : 270, .7, .18, .05); noise('bandpass', hi ? 1800 : 1200, 2, .1, .03); break; }
+    default: noise('highpass', 1400, .7, .5, .2);
+  }
+  nodes.forEach(n => { try{ n.stop(end + .05); }catch(e){} });
+  return {end: end + .05, stop(){ nodes.forEach(n => { try{ n.stop(); }catch(e){} }); }};
+}
+INSTR.push(...DRUMS);
 const IMAP = Object.fromEntries(INSTR.map(i => [i.id, i]));
+// どの音色でも、ここで鳴らす（打楽器 → 合成、高音質音源 → 録音、なければシンセ）
+function playAny(ctx, p, dest, midi, when, dur, vel, pl){
+  const I = IMAP[p.instr];
+  if (I.drum) return drumHit(ctx, dest, I.drum, midi, when, vel);
+  if (pl){ try{ const nd = sfPlay(pl, p, midi, when, dur, vel); return {end: when + dur + 1.5, stop(){ try{ nd.stop(); }catch(e){} }}; }catch(e){} }
+  return synthNote(ctx, I.s, dest, midi, when, dur, vel);
+}
+
 
 // ---------- 高音質音源（FluidR3 GM サウンドフォント） ----------
 const SF_BASES = ['https://gleitz.github.io/midi-js-soundfonts/FluidR3_GM/','https://gleitz.github.io/midi-js-soundfonts/MusyngKite/'];
@@ -179,7 +282,8 @@ function sfPlay(pl, p, midi, when, dur, vel){
 }
 async function loadSF(p){
   p.sf = null;
-  if (!useSF() || !ac) return;
+  p.sfFail = false;
+  if (!useSF() || !ac || !GM[p.instr]){ sfStatus(); return; }
   const tok = p.tok = (p.tok||0) + 1, name = GM[p.instr];
   sfStatus();
   for (const base of SF_BASES){
@@ -196,12 +300,17 @@ function sfStatus(){
   const el = $('sfStat'); if (!el) return;
   if (!parts.length){ el.textContent = ''; return; }
   if (!useSF()){ el.textContent = window.Soundfont ? '簡易シンセで鳴らしています。' : '高音質音源を読み込めないため、簡易シンセで鳴らしています。'; return; }
-  const ok = parts.filter(p=>p.sf).length, ng = parts.filter(p=>p.sfFail).length;
-  el.textContent = ok === parts.length ? '高音質音源の準備ができました。' :
-    `高音質音源を読み込み中…（${ok}/${parts.length}）` + (ng ? ' 読み込めないパートは簡易シンセで鳴らします。' : '');
+  const need = parts.filter(p=>GM[p.instr]), ok = need.filter(p=>p.sf).length, ng = need.filter(p=>p.sfFail).length;
+  el.textContent = ok === need.length ? '高音質音源の準備ができました。' :
+    `高音質音源を読み込み中…（${ok}/${need.length}）` + (ng ? ' 読み込めないパートは簡易シンセで鳴らします。' : '');
 }
 const WG = {sine:1, triangle:.85, square:.38, sawtooth:.42};
 const GUESS = [
+  [/drum ?set|drum ?kit|drums$|ドラムセット|ドラムス|^ドラム$|percussion|パーカッション|打楽器/i,'kit'],[/snare|スネア|小太鼓/i,'snare'],[/bass ?drum|kick|バスドラ|大太鼓/i,'kick'],
+  [/hi-?hat|ハイハット/i,'hihat'],[/suspended|crash|クラッシュ|サスペンド/i,'crash'],[/ride|ライド/i,'ride'],[/cymbal|シンバル/i,'cymbals'],[/tom|タム/i,'toms'],
+  [/tambourine|タンバリン/i,'tambourine'],[/triangle|トライアングル/i,'triangle'],[/wood ?block|ウッドブロック/i,'woodblock'],[/castanet|カスタネット/i,'castanets'],
+  [/clave|クラベス/i,'claves'],[/cowbell|カウベル/i,'cowbell'],[/clap|手拍子|ハンドクラップ/i,'clap'],[/shaker|シェイカー|マラカス|maracas/i,'shaker'],[/bongo|ボンゴ|conga|コンガ/i,'bongo'],
+  [/timpani|ティンパニ/i,'timpani'],
   [/piano|ピアノ|pf\b|keyboard|鍵盤/i,'piano'],[/organ|オルガン/i,'organ'],[/recorder|リコーダー|笛/i,'recorder'],
   [/piccolo|flute|フルート|ピッコロ/i,'flute'],[/clarinet|クラリネット/i,'clarinet'],[/oboe|オーボエ|bassoon|ファゴット/i,'oboe'],
   [/sax|サックス/i,'sax'],[/trumpet|cornet|トランペット|コルネット/i,'trumpet'],[/trombone|トロンボーン|euph|ユーフォ/i,'trombone'],
@@ -310,6 +419,7 @@ function render(){
   loaded = true;
   ['play','stop','pos','export'].forEach(id=>$(id).disabled=false);
   curPos = Math.min(curPos,totalTime); showPos(curPos);
+  const base = measures.length ? measures[0].bpm : 0; $('bpmV').textContent = base ? '♩=' + Math.round(base*tf) : '';
 }
 
 function setupParts(cfg){
@@ -320,7 +430,8 @@ function setupParts(cfg){
     const c = cfg && cfg[i];
     return {name: inst.Name || ('パート'+(i+1)), instr: c ? c.instr : guess(inst.Name), vol: c ? c.vol : .8, mute: c ? c.mute : false, gain:g, inst, tr};
   });
-  const opts = INSTR.map(x=>`<option value="${x.id}">${esc(x.ja)}</option>`).join('');
+  const opt = x => `<option value="${x.id}">${esc(x.ja)}</option>`;
+  const opts = `<optgroup label="旋律楽器">${INSTR.filter(x=>!x.drum).map(opt).join('')}</optgroup><optgroup label="打楽器">${INSTR.filter(x=>x.drum).map(opt).join('')}</optgroup>`;
   $('parts').innerHTML = parts.map((p,i)=>`<div class="part">
     <div class="nm">${esc(p.name)}</div>
     <select id="ins${i}" aria-label="${esc(p.name)}の音色">${opts}</select>
@@ -369,8 +480,9 @@ function buildTimeline(){
       for (const n of (ve.Notes || [])){
         const len = n.Length ? n.Length.RealValue : .25;
         if (len > 0) minLen = Math.min(minLen, len);
-        if ((n.isRest && n.isRest()) || typeof n.halfTone !== 'number' || !n.Pitch) continue;
-        const midi = n.halfTone + 12 + (parts[pi]?.tr||0), key = pi+'|'+midi, sec = len*240/bpm;
+        if (n.isRest && n.isRest()) continue;
+        const pitched = typeof n.halfTone === 'number' && n.Pitch;
+        const midi = pitched ? n.halfTone + 12 + (parts[pi]?.tr||0) : 72, key = pi+'|'+midi, sec = len*240/bpm;
         if (n.NoteTie){
           const o = openTie[key];
           let isStart = true;
@@ -432,10 +544,7 @@ function schedule(){
     const n = notes[schedIdx++], p = parts[n.part];
     if (!p) continue;
     const when = Math.max(startCtx + (n.t - startPos)/tf, ac.currentTime);
-    if (useSF() && p.sf){
-      try{ const nd = sfPlay(p.sf, p, n.midi, when, n.dur/tf, n.vel);
-        active.push({end: when + n.dur/tf + 1.5, stop(){ try{ nd.stop(); }catch(e){} }}); }catch(e){}
-    } else active.push(synthNote(ac, IMAP[p.instr].s, p.gain, n.midi, when, n.dur/tf, n.vel));
+    active.push(playAny(ac, p, p.gain, n.midi, when, n.dur/tf, n.vel, useSF() ? p.sf : null));
   }
   while (cIdx < clicks.length && clicks[cIdx].t < ahead){
     const c = clicks[cIdx++];
@@ -550,13 +659,12 @@ async function renderAudio(sr, forceSynth){
   const comp = oc.createDynamicsCompressor(); comp.threshold.value=-14; comp.ratio.value=4;
   const m = oc.createGain(); m.gain.value=.9; m.connect(comp); comp.connect(oc.destination);
   const gs = parts.map(p=>{ const g = oc.createGain(); g.gain.value = p.mute ? 0 : p.vol; g.connect(m); return g; });
-  const pls = (useSF() && !forceSynth) ? await Promise.all(parts.map((p,i)=>sfLoad(oc, GM[p.instr], gs[i]).catch(()=>null))) : parts.map(()=>null);
+  const pls = (useSF() && !forceSynth) ? await Promise.all(parts.map((p,i)=>GM[p.instr] ? sfLoad(oc, GM[p.instr], gs[i]).catch(()=>null) : null)) : parts.map(()=>null);
   for (const c of metroClicks()) clickNote(oc, oc.destination, LEAD + c.t/tf, c.lvl, metroVol());
   for (const n of notes){
     const p = parts[n.part]; if (!p) continue;
     const when = LEAD + n.t/tf, dur = n.dur/tf, pl = pls[n.part];
-    if (pl){ try{ sfPlay(pl, p, n.midi, when, dur, n.vel); continue; }catch(e){} }
-    synthNote(oc, IMAP[p.instr].s, gs[n.part], n.midi, when, dur, n.vel);
+    playAny(oc, p, gs[n.part], n.midi, when, dur, n.vel, pl);
   }
   return await oc.startRendering();
 }
@@ -789,8 +897,8 @@ function cancelExport(){
 function toggleExportUI(on){
   $('export').disabled = on || !loaded; $('cancel').style.display = on ? '' : 'none';
   $('runAll').disabled = on || !queue.length;
-  ['play','stop','pos','open','sample','zoom','tempo','res','addMany','sndMode','metro','metroVol'].forEach(id=>$(id).disabled = on);
-  document.querySelectorAll('#parts select,#parts input,#queue button').forEach(e=>e.disabled = on);
+  ['play','stop','pos','open','sample','zoom','tempo','tDown','tUp','res','addMany','sndMode','metro','metroVol'].forEach(id=>$(id).disabled = on);
+  document.querySelectorAll('#parts select,#parts input,#queue button,#tempoBtns button').forEach(e=>e.disabled = on);
 }
 
 // ---------- 保存 ----------
@@ -827,7 +935,7 @@ async function openItem(it){
   await loadScore(it.content, it.name, it);
   if (!loaded || curItem !== it) return false;
   // 高音質音源の読み込みを少し待つ
-  if (useSF()) for (let k = 0; k < 60 && parts.some(p => !p.sf && !p.sfFail); k++) await new Promise(r => setTimeout(r, 250));
+  if (useSF()) for (let k = 0; k < 60 && parts.some(p => GM[p.instr] && !p.sf && !p.sfFail); k++) await new Promise(r => setTimeout(r, 250));
   return true;
 }
 async function runAll(){
@@ -878,10 +986,21 @@ $('sample').onclick = () => { ensureAC(); loadScore(sampleXML(), 'きらきら�
 $('play').onclick = () => { ensureAC(); playing ? pause() : play(); };
 $('stop').onclick = stop;
 $('pos').oninput = e => seek(e.target.value/1000*totalTime);
-$('tempo').oninput = e => {
-  const v = +e.target.value; $('tempoV').textContent = v+'%';
+const PRESETS = [50, 60, 70, 75, 80, 90, 100, 110, 120, 150];
+$('tempoBtns').innerHTML = PRESETS.map(v => `<button data-v="${v}">${v}%</button>`).join('');
+function setTempo(v){
+  v = Math.max(30, Math.min(200, Math.round(v)));
+  $('tempo').value = v; $('tempoV').textContent = v + '%';
+  document.querySelectorAll('#tempoBtns button').forEach(b => b.classList.toggle('on', +b.dataset.v === v));
+  const base = measures.length ? measures[0].bpm : 0;
+  $('bpmV').textContent = base ? '♩=' + Math.round(base*v/100) : '';
   if (playing){ const p = curScorePos(); pause(); tf = v/100; play(p); } else { tf = v/100; if (loaded) showPos(curPos); }
-};
+}
+$('tempo').oninput = e => setTempo(+e.target.value);
+$('tempoBtns').onclick = e => { const b = e.target.closest('button'); if (b) setTempo(+b.dataset.v); };
+$('tDown').onclick = () => setTempo(+$('tempo').value - 5);
+$('tUp').onclick = () => setTempo(+$('tempo').value + 5);
+setTempo(100);
 $('zoom').onchange = () => { if (!loaded) return; const was = playing, p = curScorePos(); pause(); render(); was ? play(p) : showPos(p); };
 $('export').onclick = exportOne;
 $('sndMode').onchange = () => { ensureAC(); parts.forEach(loadSF); sfStatus(); };
